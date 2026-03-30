@@ -24,6 +24,11 @@ MAX_TOP_LIMIT = int(os.getenv("MAX_TOP_LIMIT", "10"))
 LOKI_SERVICE_LABEL = os.getenv("LOKI_SERVICE_LABEL", "app").strip() or "app"
 LOKI_HOST_LABEL = os.getenv("LOKI_HOST_LABEL", "host").strip() or "host"
 LOKI_LEVEL_LABEL = os.getenv("LOKI_LEVEL_LABEL", "level").strip() or "level"
+LOKI_HOST_FALLBACK_LABELS = tuple(
+    item.strip()
+    for item in os.getenv("LOKI_HOST_FALLBACK_LABELS", f"{LOKI_HOST_LABEL},hostname,node").split(",")
+    if item.strip()
+)
 
 LOKI_AUTH_TYPE = cast(
     Literal["none", "bearer", "api_key", "basic"],
@@ -228,6 +233,20 @@ def parse_logfmt_line(line: str) -> dict[str, str]:
     return parsed
 
 
+def resolve_effective_host(labels: dict[str, Any], parsed: dict[str, str]) -> tuple[str | None, str | None]:
+    for key in LOKI_HOST_FALLBACK_LABELS:
+        value = normalize_optional_text(labels.get(key))
+        if value:
+            return value, key
+
+    for key in ("host", "hostname", "node"):
+        value = normalize_optional_text(parsed.get(key))
+        if value:
+            return value, f"parsed.{key}"
+
+    return None, None
+
+
 def build_loki_headers() -> dict[str, str]:
     headers: dict[str, str] = {}
     if LOKI_AUTH_TYPE == "bearer" and LOKI_BEARER_TOKEN.strip():
@@ -300,12 +319,14 @@ def map_stream_result(payload: dict[str, Any], limit: int) -> list[dict[str, Any
         for ts_ns, line in stream.get("values", []):
             timestamp = datetime.fromtimestamp(int(ts_ns) / 1_000_000_000, tz=timezone.utc)
             parsed = parse_logfmt_line(line)
+            effective_host, effective_host_label = resolve_effective_host(labels, parsed)
             entries.append(
                 {
                     "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
-                    "service": labels.get(LOKI_SERVICE_LABEL),
-                    "host": labels.get(LOKI_HOST_LABEL),
-                    "level": labels.get(LOKI_LEVEL_LABEL),
+                    "service": labels.get(LOKI_SERVICE_LABEL) or parsed.get("service") or parsed.get("app"),
+                    "host": effective_host,
+                    "host_label": effective_host_label,
+                    "level": labels.get(LOKI_LEVEL_LABEL) or parsed.get("level"),
                     "labels": labels,
                     "line": line,
                     "parsed": parsed,
@@ -348,6 +369,7 @@ async def health() -> dict[str, Any]:
         "labels": {
             "service": LOKI_SERVICE_LABEL,
             "host": LOKI_HOST_LABEL,
+            "host_candidates": list(LOKI_HOST_FALLBACK_LABELS),
             "level": LOKI_LEVEL_LABEL,
         },
         "restrictions": {

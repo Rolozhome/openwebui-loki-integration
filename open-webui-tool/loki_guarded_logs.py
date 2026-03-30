@@ -10,6 +10,7 @@ licence: MIT
 from __future__ import annotations
 
 import os
+from collections import Counter
 from typing import Any, Literal, cast
 
 import httpx
@@ -152,6 +153,58 @@ class Tools:
             return f"{fallback} { ' '.join(hints) }"
         return fallback
 
+    def _truncate(self, value: str | None, *, max_length: int = 140) -> str | None:
+        if value is None:
+            return None
+        clean = " ".join(value.split())
+        if len(clean) <= max_length:
+            return clean
+        return clean[: max_length - 3].rstrip() + "..."
+
+    def _entry_message(self, item: dict[str, Any]) -> str | None:
+        parsed = item.get("parsed") or {}
+        message = parsed.get("msg") or parsed.get("message") or item.get("line")
+        return self._truncate(message)
+
+    def _entry_host(self, item: dict[str, Any]) -> str:
+        return item.get("host") or "host-desconocido"
+
+    def _entry_service(self, item: dict[str, Any]) -> str:
+        return item.get("service") or "servicio-desconocido"
+
+    def _build_top_services_summary(self, items: list[dict[str, Any]], since_value: str) -> str:
+        highlights = "; ".join(
+            f"{item.get('service', 'servicio-desconocido')} ({item.get('error_count', 0)} errores)" for item in items[:3]
+        )
+        return f"Resumen ejecutivo {since_value}: {highlights}."
+
+    def _build_logs_summary(self, items: list[dict[str, Any]], meta: dict[str, Any], since_value: str, *, noun: str) -> str:
+        filters = meta.get("filters") or {}
+        service_counts = Counter(self._entry_service(item) for item in items)
+        host_counts = Counter(self._entry_host(item) for item in items)
+        top_service, top_service_count = service_counts.most_common(1)[0]
+        top_host, top_host_count = host_counts.most_common(1)[0]
+
+        summary = (
+            f"Se encontraron {len(items)} {noun} en {meta.get('range', {}).get('since', since_value)}. "
+            f"Predomina {top_service} con {top_service_count} entradas y el host mas activo es {top_host} con {top_host_count}."
+        )
+
+        scoped_bits = []
+        if filters.get("service"):
+            scoped_bits.append(f"service={filters['service']}")
+        if filters.get("host"):
+            scoped_bits.append(f"host={filters['host']}")
+        if filters.get("level"):
+            scoped_bits.append(f"level={filters['level']}")
+        if scoped_bits:
+            summary += f" Filtros efectivos: {', '.join(scoped_bits)}."
+
+        sample = self._entry_message(items[0])
+        if sample:
+            summary += f" Ejemplo reciente: {sample}."
+        return summary
+
     def _build_error_hint(self, payload: dict[str, Any]) -> str | None:
         detail = payload.get("detail", {})
         error_type = payload.get("error_type")
@@ -204,6 +257,7 @@ class Tools:
         Use this when the user asks for recent failures, errors in a service,
         or recent incidents on a specific host. The API keeps `service` as a
         portable alias even if Loki stores that label as `app`.
+        Prioriza resumir por servicio y host antes de volcar lineas crudas.
         """
         since_value = self._resolve_since(since)
         limit_value = self._resolve_limit(limit)
@@ -236,7 +290,7 @@ class Tools:
             )
         return self._build_result(
             "recent_errors",
-            f"Found {len(items)} recent error logs for range {meta.get('range', {}).get('since', since_value)}.",
+            self._build_logs_summary(items, meta, since_value, noun="errores recientes"),
             meta,
             items,
         )
@@ -252,6 +306,7 @@ class Tools:
 
         Use this for ranking requests like "top services with more errors".
         The API normalizes the underlying Loki label to `service`.
+        Responde mejor cuando devolves un resumen ejecutivo primero y despues el ranking corto.
         """
         since_value = self._resolve_since(since)
         limit_value = self._resolve_limit(limit, fallback=5)
@@ -282,7 +337,7 @@ class Tools:
             )
         return self._build_result(
             "top_error_services",
-            f"Found {len(items)} services ranked by error count for range {meta.get('range', {}).get('since', since_value)}.",
+            self._build_top_services_summary(items, meta.get("range", {}).get("since", since_value)),
             meta,
             items,
         )
@@ -302,6 +357,7 @@ class Tools:
         Use this for filtered requests by service, host, level and time range.
         `service` is the logical service name exposed by the API.
         Never try arbitrary LogQL from the model side.
+        Si el usuario pide un endpoint exacto y no aparece, explicalo breve pero igual orienta con la evidencia disponible por servicio y host.
         """
         since_value = self._resolve_since(since)
         limit_value = self._resolve_limit(limit)
@@ -335,7 +391,7 @@ class Tools:
             )
         return self._build_result(
             "search_logs",
-            f"Found {len(items)} logs for the requested filters in range {meta.get('range', {}).get('since', since_value)}.",
+            self._build_logs_summary(items, meta, since_value, noun="logs"),
             meta,
             items,
         )

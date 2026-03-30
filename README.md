@@ -7,6 +7,7 @@ Incluye solamente:
 - `api/`: API FastAPI que expone endpoints guardados sobre Loki.
 - `open-webui-tool/`: tool de Open WebUI para consumir esa API.
 - `scripts/`: instalacion de la tool y validaciones basicas.
+- `prompts/`: prompt sugerido para Open WebUI y para la suite de evaluacion real.
 - `compose.yaml` + `.env.example`: forma simple de correr la API en Docker.
 
 No incluye laboratorio local, generadores de logs, Promtail, Grafana, Prometheus, Ollama ni evaluadores del repo original.
@@ -21,7 +22,10 @@ No incluye laboratorio local, generadores de logs, Promtail, Grafana, Prometheus
 |   `-- requirements.txt
 |-- open-webui-tool/
 |   `-- loki_guarded_logs.py
+|-- prompts/
+|   `-- openwebui-loki-real-system-prompt.md
 |-- scripts/
+|   |-- evaluate_openwebui_tool.py
 |   |-- install_openwebui_tool.py
 |   |-- smoke_test_openwebui_tool.py
 |   `-- validate_api.py
@@ -170,6 +174,15 @@ python3 scripts/install_openwebui_tool.py
 
 El script crea o actualiza la tool `loki_guarded_logs` y verifica que el contenido instalado tenga los valves esperados.
 
+### Prompt recomendado para mejor UX
+
+El repo incluye `prompts/openwebui-loki-real-system-prompt.md` para orientar mejor al modelo en el entorno real observado:
+
+- prioriza resumen ejecutivo antes del ranking o detalle
+- cae en fallback por servicio/host si no aparece un endpoint exacto
+- evita volcar lineas crudas salvo pedido explicito
+- usa el `host` efectivo resuelto por la API aunque venga por `hostname` o `node`
+
 ## 5) Validar la tool en Open WebUI
 
 Con una tool ya instalada y un modelo disponible:
@@ -188,6 +201,30 @@ Se considera bien si devuelve:
 - `tool_used: true`
 - `response_preview` no vacio
 
+El smoke test usa por defecto el prompt de `prompts/openwebui-loki-real-system-prompt.md` si existe.
+
+## 6) Correr la suite de evaluacion real
+
+Para una iteracion enfocada en el comportamiento observado en dev:
+
+```bash
+OPEN_WEBUI_URL=http://localhost:3000 \
+OPEN_WEBUI_ADMIN_EMAIL=admin@example.com \
+OPEN_WEBUI_ADMIN_PASSWORD=change-me \
+OPEN_WEBUI_MODEL_ID=tu-modelo \
+LOKI_GUARDED_API_URL=http://localhost:8081 \
+python3 scripts/evaluate_openwebui_tool.py
+```
+
+La suite consulta primero la API real para construir expectativas del momento y despues evalua Open WebUI con 4 casos:
+
+- top por servicio con resumen ejecutivo
+- consulta por servicio + host
+- fallback cuando no aparece un endpoint exacto
+- manejo de host efectivo (`host` / `hostname` / `node`)
+
+El resultado se guarda en `artifacts/evals/*.json`.
+
 ## Endpoints expuestos por la API
 
 - `GET /health`
@@ -195,15 +232,17 @@ Se considera bien si devuelve:
 - `GET /api/v1/error-services`
 - `GET /api/v1/logs/search`
 
-La API NO expone LogQL arbitrario ni escritura sobre Loki. El contrato externo sigue usando `service`, `host` y `level`, pero internamente puede mapear `service` al label real configurado (por ejemplo `app`). Ademas, las respuestas ahora pueden incluir `meta.notices` cuando la API normaliza filtros o hace clamp de limites, y `meta.hints` cuando no hay datos para ayudar al modelo a reintentar mejor.
+La API NO expone LogQL arbitrario ni escritura sobre Loki. El contrato externo sigue usando `service`, `host` y `level`, pero internamente puede mapear `service` al label real configurado (por ejemplo `app`). Ademas, las respuestas ahora pueden incluir `meta.notices` cuando la API normaliza filtros o hace clamp de limites, `meta.hints` cuando no hay datos para ayudar al modelo a reintentar mejor, y `host` resuelto de forma efectiva aunque el label principal falte y aparezca en `hostname` o `node`.
 
 ## Archivos clave
 
 - `api/app.py`: guardrails, auth hacia Loki, mapeo portable de labels y transformacion de respuestas.
 - `open-webui-tool/loki_guarded_logs.py`: tool instalable en Open WebUI.
+- `prompts/openwebui-loki-real-system-prompt.md`: prompt afinado para UX real en Open WebUI.
 - `scripts/install_openwebui_tool.py`: alta/actualizacion automatizada de la tool.
 - `scripts/validate_api.py`: chequeo simple de conectividad y consulta.
 - `scripts/smoke_test_openwebui_tool.py`: validacion end-to-end con Open WebUI.
+- `scripts/evaluate_openwebui_tool.py`: suite de evaluacion real basada en evidencia actual de la API.
 
 ## Antes de publicarlo
 

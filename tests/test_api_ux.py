@@ -76,6 +76,30 @@ class ApiUxTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("topk(3", result["meta"]["query"])
         self.assertEqual(result["meta"]["notices"][0]["reason"], "clamped_to_max")
 
+    async def test_map_stream_result_uses_effective_host_fallback(self) -> None:
+        module = load_api_module(LOKI_HOST_LABEL="host", LOKI_HOST_FALLBACK_LABELS="host,hostname,node")
+
+        payload = {
+            "data": {
+                "result": [
+                    {
+                        "stream": {
+                            module.LOKI_SERVICE_LABEL: "BL.BusGateway",
+                            "node": "sac-rabbit901",
+                            module.LOKI_LEVEL_LABEL: "ERROR",
+                        },
+                        "values": [["1710000000000000000", 'level=ERROR msg="gateway failed"']],
+                    }
+                ]
+            }
+        }
+
+        result = module.map_stream_result(payload, 10)
+
+        self.assertEqual(result[0]["host"], "sac-rabbit901")
+        self.assertEqual(result[0]["host_label"], "node")
+        self.assertEqual(result[0]["service"], "BL.BusGateway")
+
 
 class ToolUxTests(unittest.IsolatedAsyncioTestCase):
     async def test_search_logs_empty_result_includes_actionable_summary(self) -> None:
@@ -119,6 +143,60 @@ class ToolUxTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["operation"], "search_logs")
         self.assertIn("payments", result["hint"])
+
+    async def test_top_error_services_summary_is_executive(self) -> None:
+        module = load_tool_module()
+        tools = module.Tools()
+
+        payload = {
+            "data": [
+                {"service": "Fex.ApiWS510", "error_count": 12},
+                {"service": "BL.BusGateway", "error_count": 8},
+                {"service": "Variables.BusGateway", "error_count": 4},
+            ],
+            "meta": {"range": {"since": "15m"}},
+        }
+        with patch.object(tools, "_request", new=AsyncMock(return_value=payload)):
+            result = await tools.top_error_services(since="15m", limit=3)
+
+        self.assertTrue(result["ok"])
+        self.assertIn("Resumen ejecutivo 15m", result["summary"])
+        self.assertIn("Fex.ApiWS510 (12 errores)", result["summary"])
+        self.assertNotIn("timestamp=", result["summary"])
+
+    async def test_search_logs_summary_groups_by_service_and_effective_host(self) -> None:
+        module = load_tool_module()
+        tools = module.Tools()
+
+        payload = {
+            "data": [
+                {
+                    "service": "BL.BusGateway",
+                    "host": "sac-rabbit901",
+                    "host_label": "node",
+                    "line": 'level=ERROR msg="raw line should not dominate"',
+                    "parsed": {"msg": "gateway timeout on queue sync"},
+                },
+                {
+                    "service": "BL.BusGateway",
+                    "host": "sac-rabbit901",
+                    "host_label": "node",
+                    "line": 'level=ERROR msg="another raw line"',
+                    "parsed": {"msg": "gateway timeout retry"},
+                },
+            ],
+            "meta": {
+                "filters": {"service": "BL.BusGateway", "host": "sac-rabbit901", "level": None},
+                "range": {"since": "15m"},
+            },
+        }
+        with patch.object(tools, "_request", new=AsyncMock(return_value=payload)):
+            result = await tools.search_logs(service="BL.BusGateway", host="sac-rabbit901")
+
+        self.assertTrue(result["ok"])
+        self.assertIn("Predomina BL.BusGateway", result["summary"])
+        self.assertIn("host mas activo es sac-rabbit901", result["summary"])
+        self.assertIn("gateway timeout on queue sync", result["summary"])
 
 
 if __name__ == "__main__":

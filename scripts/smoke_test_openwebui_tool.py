@@ -7,6 +7,11 @@ import sys
 import urllib.error
 import urllib.request
 from http.cookiejar import CookieJar
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_SYSTEM_PROMPT_PATH = ROOT / "prompts" / "openwebui-loki-real-system-prompt.md"
 
 
 def request_json(opener, method: str, url: str, payload: dict | None = None, token: str | None = None, timeout: int = 90) -> tuple[int, dict]:
@@ -68,7 +73,7 @@ def main() -> int:
     )
     system_prompt = os.getenv(
         "OPEN_WEBUI_SYSTEM_PROMPT",
-        "Sos un asistente conectado a Loki a traves de una tool. Usa la tool para responder con datos reales, no inventes logs ni escribas LogQL libre.",
+        DEFAULT_SYSTEM_PROMPT_PATH.read_text(encoding="utf-8").strip() if DEFAULT_SYSTEM_PROMPT_PATH.exists() else "Sos un asistente conectado a Loki a traves de una tool. Usa la tool para responder con datos reales, no inventes logs ni escribas LogQL libre.",
     )
 
     if not model_id:
