@@ -10,9 +10,10 @@ import httpx
 from fastapi import FastAPI, HTTPException, Query
 
 
-app = FastAPI(title="Loki Guarded API", version="0.2.0")
+app = FastAPI(title="Loki Guarded API", version="0.3.0")
 
 LOKI_BASE_URL = os.getenv("LOKI_BASE_URL", "http://localhost:3100").rstrip("/")
+LOKI_JOB_LABEL = os.getenv("LOKI_JOB_LABEL", "job").strip() or "job"
 LOKI_JOB = os.getenv("LOKI_JOB", "").strip()
 REQUEST_TIMEOUT_SECONDS = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "10"))
 MAX_RANGE_HOURS = int(os.getenv("MAX_RANGE_HOURS", "24"))
@@ -20,6 +21,9 @@ DEFAULT_RANGE = os.getenv("DEFAULT_RANGE", "15m")
 MAX_LIMIT = int(os.getenv("MAX_LIMIT", "100"))
 DEFAULT_LIMIT = int(os.getenv("DEFAULT_LIMIT", "20"))
 MAX_TOP_LIMIT = int(os.getenv("MAX_TOP_LIMIT", "10"))
+LOKI_SERVICE_LABEL = os.getenv("LOKI_SERVICE_LABEL", "app").strip() or "app"
+LOKI_HOST_LABEL = os.getenv("LOKI_HOST_LABEL", "host").strip() or "host"
+LOKI_LEVEL_LABEL = os.getenv("LOKI_LEVEL_LABEL", "level").strip() or "level"
 
 LOKI_AUTH_TYPE = cast(
     Literal["none", "bearer", "api_key", "basic"],
@@ -35,7 +39,10 @@ LOKI_TENANT_HEADER = os.getenv("LOKI_TENANT_HEADER", "X-Scope-OrgID")
 
 ALLOWED_SERVICES = tuple(item.strip() for item in os.getenv("ALLOWED_SERVICES", "").split(",") if item.strip())
 ALLOWED_HOSTS = tuple(item.strip() for item in os.getenv("ALLOWED_HOSTS", "").split(",") if item.strip())
-ALLOWED_LEVELS = tuple(item.strip() for item in os.getenv("ALLOWED_LEVELS", "info,warn,error").split(",") if item.strip())
+ALLOWED_LEVELS = tuple(
+    item.strip() for item in os.getenv("ALLOWED_LEVELS", "DEBUG,ERROR,FATAL,INFO,WARN,info").split(",") if item.strip()
+)
+ERROR_LEVELS = tuple(item.strip() for item in os.getenv("ERROR_LEVELS", "ERROR,FATAL,error,fatal").split(",") if item.strip())
 
 _DURATION_RE = re.compile(r"^(\d+)([smhd])$")
 _LOGFMT_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)$")
@@ -106,16 +113,28 @@ def quote_label_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def build_matchers(service: str | None, host: str | None, level: str | None) -> str:
+def quote_label_regex(values: tuple[str, ...]) -> str:
+    return "|".join(re.escape(value) for value in values)
+
+
+def build_matchers(
+    service: str | None,
+    host: str | None,
+    level: str | None,
+    *,
+    level_values: tuple[str, ...] | None = None,
+) -> str:
     matchers: list[str] = []
     if LOKI_JOB:
-        matchers.append(f'job="{quote_label_value(LOKI_JOB)}"')
+        matchers.append(f'{LOKI_JOB_LABEL}="{quote_label_value(LOKI_JOB)}"')
     if service:
-        matchers.append(f'service="{quote_label_value(service)}"')
+        matchers.append(f'{LOKI_SERVICE_LABEL}="{quote_label_value(service)}"')
     if host:
-        matchers.append(f'host="{quote_label_value(host)}"')
-    if level:
-        matchers.append(f'level="{quote_label_value(level)}"')
+        matchers.append(f'{LOKI_HOST_LABEL}="{quote_label_value(host)}"')
+    if level_values:
+        matchers.append(f'{LOKI_LEVEL_LABEL}=~"{quote_label_regex(level_values)}"')
+    elif level:
+        matchers.append(f'{LOKI_LEVEL_LABEL}="{quote_label_value(level)}"')
     return "{" + ", ".join(matchers) + "}"
 
 
@@ -208,6 +227,9 @@ def map_stream_result(payload: dict[str, Any], limit: int) -> list[dict[str, Any
             entries.append(
                 {
                     "timestamp": timestamp.isoformat().replace("+00:00", "Z"),
+                    "service": labels.get(LOKI_SERVICE_LABEL),
+                    "host": labels.get(LOKI_HOST_LABEL),
+                    "level": labels.get(LOKI_LEVEL_LABEL),
                     "labels": labels,
                     "line": line,
                     "parsed": parsed,
@@ -242,11 +264,21 @@ async def health() -> dict[str, Any]:
         "status": "ok",
         "proxy": "loki-guarded-api",
         "loki_base_url": LOKI_BASE_URL,
-        "job": LOKI_JOB or None,
+        "job": {
+            "label": LOKI_JOB_LABEL,
+            "value": LOKI_JOB or None,
+            "enabled": bool(LOKI_JOB),
+        },
+        "labels": {
+            "service": LOKI_SERVICE_LABEL,
+            "host": LOKI_HOST_LABEL,
+            "level": LOKI_LEVEL_LABEL,
+        },
         "restrictions": {
             "allowed_services": list(ALLOWED_SERVICES),
             "allowed_hosts": list(ALLOWED_HOSTS),
             "allowed_levels": list(ALLOWED_LEVELS),
+            "error_levels": list(ERROR_LEVELS),
             "max_range_hours": MAX_RANGE_HOURS,
             "max_limit": MAX_LIMIT,
             "max_top_limit": MAX_TOP_LIMIT,
@@ -269,11 +301,10 @@ async def recent_errors(
     effective_limit = clamp_limit(limit)
     service = validate_allowed("service", service, ALLOWED_SERVICES)
     host = validate_allowed("host", host, ALLOWED_HOSTS)
-    level = "error"
 
     end = datetime.now(tz=timezone.utc)
     start = end - window
-    query = build_matchers(service, host, level)
+    query = build_matchers(service, host, None, level_values=ERROR_LEVELS)
     payload = await loki_get(
         "/loki/api/v1/query_range",
         {
@@ -293,7 +324,7 @@ async def recent_errors(
             "filters": {
                 "service": service,
                 "host": host,
-                "level": level,
+                "level": list(ERROR_LEVELS),
             },
             "range": {
                 "since": since,
@@ -314,14 +345,14 @@ async def top_error_services(
     window = parse_duration(since)
     effective_limit = clamp_limit(limit, max_limit=MAX_TOP_LIMIT)
     query = (
-        f"topk({effective_limit}, sum by (service) "
-        f"(count_over_time({build_matchers(None, None, 'error')}[{since}])))"
+        f"topk({effective_limit}, sum by ({LOKI_SERVICE_LABEL}) "
+        f"(count_over_time({build_matchers(None, None, None, level_values=ERROR_LEVELS)}[{since}])))"
     )
     payload = await loki_get("/loki/api/v1/query", {"query": query})
 
     items = []
     for item in payload.get("data", {}).get("result", []):
-        service = item.get("metric", {}).get("service", "unknown")
+        service = item.get("metric", {}).get(LOKI_SERVICE_LABEL, "unknown")
         value = item.get("value", [None, "0"])[1]
         items.append({"service": service, "error_count": int(float(value))})
 

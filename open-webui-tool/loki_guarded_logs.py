@@ -3,7 +3,7 @@ title: Loki Guarded Logs
 author: OpenCode
 description: Safe Loki queries through a guarded intermediary API
 required_open_webui_version: 0.8.0
-version: 0.3.0
+version: 0.4.0
 licence: MIT
 """
 
@@ -98,7 +98,7 @@ class Tools:
                     "detail": {"error": "network_error", "message": str(exc)},
                 }
 
-    def _extract_error_detail(self, response: httpx.Response) -> dict[str, Any]:
+    def _extract_error_detail(self, response: Any) -> dict[str, Any]:
         try:
             payload = response.json()
         except ValueError:
@@ -176,7 +176,8 @@ class Tools:
         Get recent error logs from Loki through the guarded API.
 
         Use this when the user asks for recent failures, errors in a service,
-        or recent incidents on a specific host.
+        or recent incidents on a specific host. The API keeps `service` as a
+        portable alias even if Loki stores that label as `app`.
         """
         since_value = self._resolve_since(since)
         limit_value = self._resolve_limit(limit)
@@ -213,6 +214,7 @@ class Tools:
         Get the services with the most errors in Loki.
 
         Use this for ranking requests like "top services with more errors".
+        The API normalizes the underlying Loki label to `service`.
         """
         since_value = self._resolve_since(since)
         limit_value = self._resolve_limit(limit, fallback=5)
@@ -250,6 +252,7 @@ class Tools:
         Search logs in Loki by allowed labels only.
 
         Use this for filtered requests by service, host, level and time range.
+        `service` is the logical service name exposed by the API.
         Never try arbitrary LogQL from the model side.
         """
         since_value = self._resolve_since(since)

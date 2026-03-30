@@ -35,7 +35,7 @@ No incluye laboratorio local, generadores de logs, Promtail, Grafana, Prometheus
 
 1. Open WebUI llama a la tool `Loki Guarded Logs`.
 2. La tool habla con la API intermedia, no con Loki directo.
-3. La API aplica guardrails simples: rango maximo, limites de resultados y allowlists opcionales.
+3. La API aplica guardrails simples: rango maximo, limites de resultados, mapeo portable de labels y allowlists opcionales.
 4. La API consulta Loki real y devuelve datos estructurados para que el modelo responda con grounding.
 
 ## 1) Deploy de la API
@@ -63,22 +63,45 @@ uvicorn app:app --host 0.0.0.0 --port 8081 --app-dir api
 Edita `.env` y ajusta lo minimo necesario:
 
 ```dotenv
-LOKI_BASE_URL=https://tu-loki-real.example.com
+LOKI_BASE_URL=http://172.16.7.73:3101
+LOKI_SERVICE_LABEL=app
+LOKI_HOST_LABEL=host
+LOKI_LEVEL_LABEL=level
+LOKI_JOB_LABEL=job
 LOKI_JOB=
 ALLOWED_SERVICES=
 ALLOWED_HOSTS=
-ALLOWED_LEVELS=info,warn,error
+ALLOWED_LEVELS=DEBUG,ERROR,FATAL,INFO,WARN,info
+ERROR_LEVELS=ERROR,FATAL,error,fatal
 LOKI_AUTH_TYPE=none
 LOKI_TENANT_ID=
 ```
 
 Notas importantes:
 
-- `LOKI_BASE_URL`: URL base del Loki existente.
-- `LOKI_JOB`: si lo completas, la API fuerza ese label `job=` en todas las queries; si lo dejas vacio, no lo agrega.
+- `LOKI_BASE_URL`: URL base del Loki existente. Para el entorno real validado en este repo: `http://172.16.7.73:3101`.
+- `LOKI_SERVICE_LABEL`: label real que representa el servicio. En este Loki es `app`, pero la API sigue exponiendo el filtro portable `service`.
+- `LOKI_HOST_LABEL`, `LOKI_LEVEL_LABEL`: labels reales usados por Loki para `host` y `level`.
+- `LOKI_JOB`: es realmente opcional. Si queda vacio, la API no agrega matcher de job. Si algun otro entorno lo necesita, se usa junto con `LOKI_JOB_LABEL`.
 - `ALLOWED_SERVICES`, `ALLOWED_HOSTS`: si quedan vacios, no se restringen esos filtros.
-- `ALLOWED_LEVELS`: por defecto permite `info,warn,error`; si tus logs usan otros valores, cambialo o dejalo vacio para no restringir.
+- `ALLOWED_LEVELS`: usa valores exactos del label `level`. En este Loki conviene arrancar con `DEBUG,ERROR,FATAL,INFO,WARN,info`.
+- `ERROR_LEVELS`: niveles que la API considera errores para `/api/v1/errors` y `/api/v1/error-services`. En este Loki conviene incluir `ERROR,FATAL,error,fatal`.
 - `MAX_RANGE_HOURS`, `MAX_LIMIT`, `MAX_TOP_LIMIT`: controlan el blast radius de las consultas.
+
+### Labels observados en el Loki real del usuario
+
+Con la evidencia disponible, este Loki expone labels como:
+
+- `app`, `cluster`, `compose_project`, `compose_service`, `env`, `filename`
+- `host`, `hostname`, `level`, `node`, `source`
+- `swarm_service`, `swarm_stack`
+
+Y ademas:
+
+- `job` no existe
+- `service` no existe
+- `host` existe con valores como `it-devops901.nosis.interno`, `sac-rabbit801.nosis.interno`, `sac-rabbit901`
+- `level` existe con valores como `DEBUG`, `ERROR`, `FATAL`, `INFO`, `WARN`, `info`
 
 ### Si Loki requiere autenticacion
 
@@ -99,7 +122,7 @@ Si queres filtrar la validacion:
 
 ```bash
 VALIDATE_SERVICE=payments \
-VALIDATE_LEVEL=error \
+VALIDATE_LEVEL=ERROR \
 python3 scripts/validate_api.py
 ```
 
@@ -108,6 +131,8 @@ Chequeos esperados:
 - `status: ok`
 - `health_status: ok`
 - `upstream_status: 200`
+- `labels.service: app`
+- `job.enabled: false` si no usas ese label
 - `result_count` mayor o igual a `0`
 
 ## 4) Instalar la tool en un Open WebUI existente
@@ -170,11 +195,11 @@ Se considera bien si devuelve:
 - `GET /api/v1/error-services`
 - `GET /api/v1/logs/search`
 
-La API NO expone LogQL arbitrario ni escritura sobre Loki.
+La API NO expone LogQL arbitrario ni escritura sobre Loki. El contrato externo sigue usando `service`, `host` y `level`, pero internamente puede mapear `service` al label real configurado (por ejemplo `app`).
 
 ## Archivos clave
 
-- `api/app.py`: guardrails, auth hacia Loki, endpoints y transformacion de respuestas.
+- `api/app.py`: guardrails, auth hacia Loki, mapeo portable de labels y transformacion de respuestas.
 - `open-webui-tool/loki_guarded_logs.py`: tool instalable en Open WebUI.
 - `scripts/install_openwebui_tool.py`: alta/actualizacion automatizada de la tool.
 - `scripts/validate_api.py`: chequeo simple de conectividad y consulta.
@@ -183,6 +208,6 @@ La API NO expone LogQL arbitrario ni escritura sobre Loki.
 ## Antes de publicarlo
 
 - define valores reales y conservadores para `ALLOWED_*`
-- valida si tu Loki usa `service`, `host` y `level` como labels; si no, adapta el matcher o la documentacion
+- valida si otro Loki usa labels distintos y ajusta `LOKI_SERVICE_LABEL`, `LOKI_HOST_LABEL`, `LOKI_LEVEL_LABEL` o `LOKI_JOB_LABEL`
 - cambia defaults inseguros de ejemplo (`change-me`) aunque no se versionan secretos reales
 - considera agregar auth delante de esta API si la vas a exponer fuera de una red privada
