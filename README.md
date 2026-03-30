@@ -35,7 +35,7 @@ No incluye laboratorio local, generadores de logs, Promtail, Grafana, Prometheus
 
 1. Open WebUI llama a la tool `Loki Guarded Logs`.
 2. La tool habla con la API intermedia, no con Loki directo.
-3. La API aplica guardrails simples: rango maximo, limites de resultados, mapeo portable de labels y allowlists opcionales.
+3. La API aplica guardrails simples: rango maximo, limites de resultados con clamp, mapeo portable de labels y allowlists opcionales.
 4. La API consulta Loki real y devuelve datos estructurados para que el modelo responda con grounding.
 
 ## 1) Deploy de la API
@@ -83,10 +83,10 @@ Notas importantes:
 - `LOKI_SERVICE_LABEL`: label real que representa el servicio. En este Loki es `app`, pero la API sigue exponiendo el filtro portable `service`.
 - `LOKI_HOST_LABEL`, `LOKI_LEVEL_LABEL`: labels reales usados por Loki para `host` y `level`.
 - `LOKI_JOB`: es realmente opcional. Si queda vacio, la API no agrega matcher de job. Si algun otro entorno lo necesita, se usa junto con `LOKI_JOB_LABEL`.
-- `ALLOWED_SERVICES`, `ALLOWED_HOSTS`: si quedan vacios, no se restringen esos filtros.
-- `ALLOWED_LEVELS`: usa valores exactos del label `level`. En este Loki conviene arrancar con `DEBUG,ERROR,FATAL,INFO,WARN,info`.
+- `ALLOWED_SERVICES`, `ALLOWED_HOSTS`: si quedan vacios, no se restringen esos filtros. Si tienen valores, la API intenta resolver `service`/`host` en forma case-insensitive y conserva el valor canonico configurado.
+- `ALLOWED_LEVELS`: usa valores del label `level`. La API normaliza aliases comunes (`error`, `err`, `warning`, `critical`) al valor permitido mas razonable y tambien intenta matching case-insensitive cuando no hay ambiguedad.
 - `ERROR_LEVELS`: niveles que la API considera errores para `/api/v1/errors` y `/api/v1/error-services`. En este Loki conviene incluir `ERROR,FATAL,error,fatal`.
-- `MAX_RANGE_HOURS`, `MAX_LIMIT`, `MAX_TOP_LIMIT`: controlan el blast radius de las consultas.
+- `MAX_RANGE_HOURS`, `MAX_LIMIT`, `MAX_TOP_LIMIT`: controlan el blast radius de las consultas. Si `limit` o `top limit` superan el maximo, la API hace clamp en vez de rechazar la consulta y expone el ajuste en `meta.notices`.
 
 ### Labels observados en el Loki real del usuario
 
@@ -195,7 +195,7 @@ Se considera bien si devuelve:
 - `GET /api/v1/error-services`
 - `GET /api/v1/logs/search`
 
-La API NO expone LogQL arbitrario ni escritura sobre Loki. El contrato externo sigue usando `service`, `host` y `level`, pero internamente puede mapear `service` al label real configurado (por ejemplo `app`).
+La API NO expone LogQL arbitrario ni escritura sobre Loki. El contrato externo sigue usando `service`, `host` y `level`, pero internamente puede mapear `service` al label real configurado (por ejemplo `app`). Ademas, las respuestas ahora pueden incluir `meta.notices` cuando la API normaliza filtros o hace clamp de limites, y `meta.hints` cuando no hay datos para ayudar al modelo a reintentar mejor.
 
 ## Archivos clave
 

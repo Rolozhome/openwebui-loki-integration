@@ -44,6 +44,19 @@ ALLOWED_LEVELS = tuple(
 )
 ERROR_LEVELS = tuple(item.strip() for item in os.getenv("ERROR_LEVELS", "ERROR,FATAL,error,fatal").split(",") if item.strip())
 
+LEVEL_ALIASES = {
+    "debug": "DEBUG",
+    "dbg": "DEBUG",
+    "info": "INFO",
+    "information": "INFO",
+    "warn": "WARN",
+    "warning": "WARN",
+    "err": "ERROR",
+    "error": "ERROR",
+    "fatal": "FATAL",
+    "critical": "FATAL",
+}
+
 _DURATION_RE = re.compile(r"^(\d+)([smhd])$")
 _LOGFMT_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>.*)$")
 
@@ -79,34 +92,82 @@ def parse_duration(raw: str) -> timedelta:
     return duration
 
 
-def validate_allowed(name: str, value: str | None, allowed: tuple[str, ...]) -> str | None:
-    if value is None or not allowed:
-        return value
-    if value not in allowed:
-        raise HTTPException(
-            status_code=422,
-            detail={
+def normalize_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    return normalized or None
+
+
+def resolve_allowed(
+    name: str,
+    value: str | None,
+    allowed: tuple[str, ...],
+    *,
+    aliases: dict[str, str] | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    normalized_value = normalize_optional_text(value)
+    if normalized_value is None:
+        return None, None
+    if not allowed:
+        return normalized_value, None
+
+    candidate = aliases.get(normalized_value.casefold(), normalized_value) if aliases else normalized_value
+
+    if candidate in allowed:
+        if candidate != normalized_value:
+            return candidate, {
+                "field": name,
+                "requested": normalized_value,
+                "applied": candidate,
+                "reason": "alias_match",
+            }
+        return candidate, None
+
+    casefold_matches = [item for item in allowed if item.casefold() == candidate.casefold()]
+    if len(casefold_matches) == 1:
+        resolved = casefold_matches[0]
+        return resolved, {
+            "field": name,
+            "requested": normalized_value,
+            "applied": resolved,
+            "reason": "case_insensitive_match",
+        }
+
+    detail: dict[str, Any] = {
+        "field": name,
+        "value": normalized_value,
+        "allowed": list(allowed),
+    }
+    if len(casefold_matches) > 1:
+        detail.update(
+            {
+                "error": "ambiguous_filter",
+                "message": f"{name} coincide con multiples valores permitidos; usa un valor exacto",
+                "candidates": casefold_matches,
+            }
+        )
+    else:
+        detail.update(
+            {
                 "error": "invalid_filter",
                 "message": f"{name} debe ser uno de los valores permitidos",
-                "field": name,
-                "value": value,
-                "allowed": list(allowed),
-            },
+            }
         )
-    return value
+    raise HTTPException(status_code=422, detail=detail)
 
 
-def clamp_limit(limit: int, *, max_limit: int = MAX_LIMIT) -> int:
-    if limit < 1 or limit > max_limit:
-        raise HTTPException(
-            status_code=422,
-            detail={
-                "error": "invalid_limit",
-                "message": f"limit debe estar entre 1 y {max_limit}",
-                "value": limit,
-            },
-        )
-    return limit
+def clamp_limit(limit: int, *, max_limit: int = MAX_LIMIT) -> tuple[int, dict[str, Any] | None]:
+    clamped = min(max(limit, 1), max_limit)
+    if clamped == limit:
+        return clamped, None
+    reason = "clamped_to_min" if limit < 1 else "clamped_to_max"
+    return clamped, {
+        "field": "limit",
+        "requested": limit,
+        "applied": clamped,
+        "reason": reason,
+    }
 
 
 def quote_label_value(value: str) -> str:
@@ -115,6 +176,21 @@ def quote_label_value(value: str) -> str:
 
 def quote_label_regex(values: tuple[str, ...]) -> str:
     return "|".join(re.escape(value) for value in values)
+
+
+def build_meta_notices(*entries: dict[str, Any] | None) -> list[dict[str, Any]]:
+    return [entry for entry in entries if entry is not None]
+
+
+def build_empty_hints(*, service: str | None, host: str | None, level: str | None) -> list[str]:
+    hints = ["Amplia el rango `since` si esperabas actividad reciente."]
+    if service:
+        hints.append("Proba sin `service` si no estas seguro del nombre exacto del servicio.")
+    if host:
+        hints.append("Proba sin `host` para confirmar si el filtro esta dejando afuera resultados.")
+    if level:
+        hints.append("Proba sin `level` o con otro alias comun como ERROR/WARN/INFO para ampliar la busqueda.")
+    return hints
 
 
 def build_matchers(
@@ -298,9 +374,9 @@ async def recent_errors(
     host: str | None = Query(None),
 ) -> dict[str, Any]:
     window = parse_duration(since)
-    effective_limit = clamp_limit(limit)
-    service = validate_allowed("service", service, ALLOWED_SERVICES)
-    host = validate_allowed("host", host, ALLOWED_HOSTS)
+    effective_limit, limit_notice = clamp_limit(limit)
+    service, service_notice = resolve_allowed("service", service, ALLOWED_SERVICES)
+    host, host_notice = resolve_allowed("host", host, ALLOWED_HOSTS)
 
     end = datetime.now(tz=timezone.utc)
     start = end - window
@@ -332,6 +408,8 @@ async def recent_errors(
                 "end": end.isoformat().replace("+00:00", "Z"),
             },
             "limit": effective_limit,
+            "notices": build_meta_notices(limit_notice, service_notice, host_notice),
+            "hints": build_empty_hints(service=service, host=host, level=None) if not items else [],
             "query": query,
         },
     }
@@ -343,7 +421,7 @@ async def top_error_services(
     limit: int = Query(5),
 ) -> dict[str, Any]:
     window = parse_duration(since)
-    effective_limit = clamp_limit(limit, max_limit=MAX_TOP_LIMIT)
+    effective_limit, limit_notice = clamp_limit(limit, max_limit=MAX_TOP_LIMIT)
     query = (
         f"topk({effective_limit}, sum by ({LOKI_SERVICE_LABEL}) "
         f"(count_over_time({build_matchers(None, None, None, level_values=ERROR_LEVELS)}[{since}])))"
@@ -369,6 +447,8 @@ async def top_error_services(
                 "end": now.isoformat().replace("+00:00", "Z"),
             },
             "limit": effective_limit,
+            "notices": build_meta_notices(limit_notice),
+            "hints": ["Amplia el rango `since` si queres capturar mas actividad historica."] if not items else [],
             "query": query,
         },
     }
@@ -383,10 +463,10 @@ async def search_logs(
     level: str | None = Query(None),
 ) -> dict[str, Any]:
     window = parse_duration(since)
-    effective_limit = clamp_limit(limit)
-    service = validate_allowed("service", service, ALLOWED_SERVICES)
-    host = validate_allowed("host", host, ALLOWED_HOSTS)
-    level = validate_allowed("level", level, ALLOWED_LEVELS)
+    effective_limit, limit_notice = clamp_limit(limit)
+    service, service_notice = resolve_allowed("service", service, ALLOWED_SERVICES)
+    host, host_notice = resolve_allowed("host", host, ALLOWED_HOSTS)
+    level, level_notice = resolve_allowed("level", level, ALLOWED_LEVELS, aliases=LEVEL_ALIASES)
 
     end = datetime.now(tz=timezone.utc)
     start = end - window
@@ -418,6 +498,8 @@ async def search_logs(
                 "end": end.isoformat().replace("+00:00", "Z"),
             },
             "limit": effective_limit,
+            "notices": build_meta_notices(limit_notice, service_notice, host_notice, level_notice),
+            "hints": build_empty_hints(service=service, host=host, level=level) if not items else [],
             "query": query,
         },
     }

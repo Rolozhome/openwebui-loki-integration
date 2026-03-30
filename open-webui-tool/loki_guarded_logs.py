@@ -131,6 +131,7 @@ class Tools:
 
     def _build_error_result(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         detail = payload.get("detail", {})
+        hint = self._build_error_hint(payload)
         return {
             "ok": False,
             "operation": operation,
@@ -140,8 +141,33 @@ class Tools:
             "field": detail.get("field"),
             "value": detail.get("value"),
             "allowed": detail.get("allowed"),
+            "candidates": detail.get("candidates"),
+            "hint": hint,
             "detail": detail,
         }
+
+    def _build_empty_summary(self, operation: str, meta: dict[str, Any], fallback: str) -> str:
+        hints = meta.get("hints") or []
+        if hints:
+            return f"{fallback} { ' '.join(hints) }"
+        return fallback
+
+    def _build_error_hint(self, payload: dict[str, Any]) -> str | None:
+        detail = payload.get("detail", {})
+        error_type = payload.get("error_type")
+        if error_type in {"invalid_filter", "ambiguous_filter"}:
+            allowed = detail.get("allowed") or []
+            candidates = detail.get("candidates") or []
+            if candidates:
+                return f"Usa uno de estos valores exactos: {', '.join(candidates)}."
+            if allowed:
+                preview = ", ".join(str(item) for item in allowed[:10])
+                return f"Proba con uno de los valores permitidos: {preview}."
+        if error_type == "invalid_duration":
+            return "Usa un rango relativo como 15m, 1h o 24h."
+        if error_type == "network_error":
+            return "Verifica conectividad entre Open WebUI y la API intermedia."
+        return None
 
     def _build_headers(self) -> dict[str, str]:
         auth_type = self.valves.auth_type
@@ -197,6 +223,17 @@ class Tools:
 
         items = payload.get("data", [])
         meta = payload.get("meta", {})
+        if not items:
+            return self._build_result(
+                "recent_errors",
+                self._build_empty_summary(
+                    "recent_errors",
+                    meta,
+                    "No aparecieron errores recientes con esos filtros.",
+                ),
+                meta,
+                items,
+            )
         return self._build_result(
             "recent_errors",
             f"Found {len(items)} recent error logs for range {meta.get('range', {}).get('since', since_value)}.",
@@ -232,6 +269,17 @@ class Tools:
 
         items = payload.get("data", [])
         meta = payload.get("meta", {})
+        if not items:
+            return self._build_result(
+                "top_error_services",
+                self._build_empty_summary(
+                    "top_error_services",
+                    meta,
+                    "No hubo servicios con errores para ese rango.",
+                ),
+                meta,
+                items,
+            )
         return self._build_result(
             "top_error_services",
             f"Found {len(items)} services ranked by error count for range {meta.get('range', {}).get('since', since_value)}.",
@@ -274,6 +322,17 @@ class Tools:
 
         items = payload.get("data", [])
         meta = payload.get("meta", {})
+        if not items:
+            return self._build_result(
+                "search_logs",
+                self._build_empty_summary(
+                    "search_logs",
+                    meta,
+                    "No aparecieron logs con esos filtros.",
+                ),
+                meta,
+                items,
+            )
         return self._build_result(
             "search_logs",
             f"Found {len(items)} logs for the requested filters in range {meta.get('range', {}).get('since', since_value)}.",
